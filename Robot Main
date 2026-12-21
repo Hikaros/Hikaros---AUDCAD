@@ -1,0 +1,474 @@
+
+// ============================================================================
+// Sterg Robot - Version v1.5.0
+// Date: 05-01-2026
+// Author: Stergio Chikaros
+// Description:
+// A robust cTrader automated trading bot that uses EMA crossover, ATR volatility,
+// and ADX trend strength to place grid-based trades with dynamic SL/TP.
+// Features:
+// - Modern API usage (no obsolete methods)
+// - SL/TP validation to prevent broker errors
+// - Closure reason tracking for transparency
+// - Detailed comments for maintainability
+// ============================================================================
+
+using cAlgo.API;                // Core cTrader API for trading operations
+using cAlgo.API.Indicators;     // Indicator classes (EMA, ATR, ADX)
+using System;                   // Basic .NET types
+using System.Collections.Generic; // For lists and dictionaries
+
+namespace cAlgo
+{
+    [Robot(TimeZone = TimeZones.UTC, AccessRights = AccessRights.None)]
+    public class StergRobot : Robot
+    {
+        // ============================================================================
+        // ENUMS AND PARAMETERS
+        // ============================================================================
+        // TradeMode enum allows user to select which signals to trade:
+        // Both = Buy and Sell signals
+        // BuyOnly = Only Buy signals
+        // SellOnly = Only Sell signals
+        public enum TradeMode { Both, BuyOnly, SellOnly }
+
+        // ------------------- Trading Options -------------------
+        [Parameter("Trade Direction", DefaultValue = TradeMode.Both, Group = "Trading Options")]
+        public TradeMode TradeDirection { get; set; } // Controls which signals bot will trade
+
+        [Parameter("Enable Session Filter", DefaultValue = true, Group = "Trading Options")]
+        public bool EnableSessionFilter { get; set; } // Restrict trading to London & NY sessions
+
+        // Session hours in UTC (used for filtering trades during active market hours)
+        [Parameter("London Start Hour (UTC)", DefaultValue = 8)]
+        public int LondonStartHour { get; set; }
+
+        [Parameter("London End Hour (UTC)", DefaultValue = 17)]
+        public int LondonEndHour { get; set; }
+
+        [Parameter("NY Start Hour (UTC)", DefaultValue = 13)]
+        public int NYStartHour { get; set; }
+
+        [Parameter("NY End Hour (UTC)", DefaultValue = 22)]
+        public int NYEndHour { get; set; }
+
+        // ------------------- Strategy Parameters -------------------
+        [Parameter("Fast EMA Period", DefaultValue = 50)]
+        public int FastEmaPeriod { get; set; } // Short-term EMA for trend detection
+
+        [Parameter("Slow EMA Period", DefaultValue = 200)]
+        public int SlowEmaPeriod { get; set; } // Long-term EMA for trend confirmation
+
+        [Parameter("ATR Period", DefaultValue = 14)]
+        public int AtrPeriod { get; set; } // ATR for volatility-based grid spacing
+
+        [Parameter("ADX Period", DefaultValue = 14)]
+        public int AdxPeriod { get; set; } // ADX for trend strength measurement
+
+        [Parameter("ADX Threshold", DefaultValue = 20)]
+        public double AdxThreshold { get; set; } // Minimum ADX value for strong trend
+
+        [Parameter("Grid Levels", DefaultValue = 3)]
+        public int GridLevels { get; set; } // Number of grid orders to place
+
+        [Parameter("ATR Grid Multiplier", DefaultValue = 1.0)]
+        public double AtrGridMultiplier { get; set; } // Spacing multiplier for grid orders
+
+        [Parameter("Volume (Lots)", DefaultValue = 0.01)]
+        public double Volume { get; set; } // Trade size per order
+
+        [Parameter("Max Open Positions", DefaultValue = 10)]
+        public int MaxOpenPositions { get; set; } // Safety limit for open positions
+
+        // ------------------- Support/Resistance Settings -------------------
+        [Parameter("SR TimeFrame", DefaultValue = "Hour")]
+        public TimeFrame SR_TimeFrame { get; set; } // Timeframe for SR calculation
+
+        [Parameter("SR Lookback Bars", DefaultValue = 50)]
+        public int SR_LookbackBars { get; set; } // Number of bars to look back for SR
+
+        [Parameter("SR Buffer (pips)", DefaultValue = 5)]
+        public int SR_BufferPips { get; set; } // Buffer added to SR levels for SL
+
+        [Parameter("Min Bars Between Signals", DefaultValue = 10)]
+        public int MinBarsBetweenSignals { get; set; } // Anti-overtrading filter
+
+        [Parameter("ATR Buffer Multiplier", DefaultValue = 1.5)]
+        public double AtrBufferMultiplier { get; set; } // ATR multiplier for SL buffer
+
+        // ------------------- Debug & Monitoring -------------------
+        [Parameter("Enable Debug Mode", DefaultValue = false, Group = "Monitoring")]
+        public bool EnableDebugMode { get; set; } // Toggle detailed logs for debugging
+
+        [Parameter("Show Indicator Values", DefaultValue = false, Group = "Monitoring")]
+        public bool ShowIndicatorValues { get; set; } // Log EMA, ATR, ADX values for transparency
+
+        [Parameter("Show Basket Status", DefaultValue = false, Group = "Monitoring")]
+        public bool ShowBasketStatus { get; set; } // Log basket profit and SL/TP updates
+
+        // ============================================================================
+        // INDICATORS AND STATE VARIABLES
+        // ============================================================================
+        private ExponentialMovingAverage fastEMA; // Short-term EMA for trend detection
+        private ExponentialMovingAverage slowEMA; // Long-term EMA for trend confirmation
+        private AverageTrueRange atr; // ATR for volatility-based grid spacing
+        private AverageDirectionalMovementIndexRating adx; // ADX for trend strength
+
+        private TradeType basketDirection; // Current basket direction (Buy/Sell)
+        private long mainEntryId = -1; // ID of main entry position for basket tracking
+        private string mainEntryLabel = "MainEntry"; // Label for main entry position
+        private int lastSignalIndex = -100; // Last bar index where a signal was executed
+        private double basketSL; // Unified Stop Loss for basket
+        private double basketTP; // Unified Take Profit for basket
+        private double lastBasketSL = double.NaN; // Tracks last applied SL for locking gains
+        private List<double> gridLevelsPrices = new List<double>(); // Stores grid prices for SL lock logic
+
+        // Closure reason tracking (used to print why a position was closed)
+        public enum CloseReason { Unknown, EMATouchExit, StopLossHit, TakeProfitHit, ManualClose }
+        private Dictionary<long, CloseReason> positionCloseReasons = new Dictionary<long, CloseReason>();
+
+        // ============================================================================
+        // INITIALISATION
+        // ============================================================================
+        protected override void OnStart()
+        {
+            // Print startup message for transparency
+            Print("Sterg Robot v1.5.0 started with updated API and safety checks.");
+
+            // Initialise indicators for trend and volatility analysis
+            fastEMA = Indicators.ExponentialMovingAverage(Bars.ClosePrices, FastEmaPeriod);
+            slowEMA = Indicators.ExponentialMovingAverage(Bars.ClosePrices, SlowEmaPeriod);
+            atr = Indicators.AverageTrueRange(AtrPeriod, MovingAverageType.Exponential);
+            adx = Indicators.AverageDirectionalMovementIndexRating(AdxPeriod);
+
+            // Subscribe to position closed event for basket cleanup and reason logging
+            Positions.Closed += OnPositionClosed;
+        }
+
+        // ============================================================================
+        // MAIN LOGIC: EXECUTE ON BAR CLOSE
+        // ============================================================================
+        protected override void OnBar()
+        {
+            int index = Bars.Count - 1; // Current bar index
+
+            // Monitoring: Basket status
+            if (ShowBasketStatus && Positions.Count > 0)
+            {
+                double basketProfit = 0;
+                foreach (var pos in Positions) basketProfit += pos.NetProfit;
+                Print($"[MONITOR] Basket Profit: {basketProfit:F2}, SL={basketSL:F5}, TP={basketTP:F5}");
+            }
+
+            double atrValue = atr.Result.LastValue; // Current ATR value
+            double entryPrice = Bars.ClosePrices.Last(1); // Use last bar's close price for entry
+
+            // Dynamic SL/TP recalculation for active basket
+            if (Positions.Count > 0)
+            {
+                CalculateSLandTP(Symbol.Bid, atrValue, out basketSL, out basketTP);
+                ApplyUnifiedSLTP(basketSL, basketTP);
+            }
+
+            // Anti-overtrading: ensure minimum bars between signals
+            if (index - lastSignalIndex < MinBarsBetweenSignals) return;
+
+            // Apply session filter if enabled
+            if (EnableSessionFilter && !IsWithinTradingSessions()) return;
+
+            // Safety: limit max open positions
+            if (Positions.Count >= MaxOpenPositions) return;
+
+            // Avoid duplicate baskets: check if main entry exists
+            if (HasActiveBasket()) return;
+
+            // Determine trend direction using EMA crossover
+            bool bullish = fastEMA.Result.LastValue > slowEMA.Result.LastValue;
+            bool bearish = fastEMA.Result.LastValue < slowEMA.Result.LastValue;
+
+            // Check ADX for trend strength
+            bool strongTrend = adx.ADX.LastValue > AdxThreshold;
+            if (!strongTrend) return; // Skip if trend is weak
+
+            // Debug: Indicator values
+            if (EnableDebugMode && ShowIndicatorValues)
+                Print($"FastEMA={fastEMA.Result.LastValue:F5}, SlowEMA={slowEMA.Result.LastValue:F5}, ATR={atrValue:F5}, ADX={adx.ADX.LastValue:F2}");
+
+            // Place grid orders based on trade direction filter
+            if (bullish && (TradeDirection == TradeMode.Both || TradeDirection == TradeMode.BuyOnly))
+            {
+                basketDirection = TradeType.Buy;
+                PlaceGridOrders(entryPrice, atrValue);
+                lastSignalIndex = index;
+                if (EnableDebugMode) Print($"[DEBUG] Bullish signal detected. Placed BUY grid. Time {Server.Time}");
+            }
+            else if (bearish && (TradeDirection == TradeMode.Both || TradeDirection == TradeMode.SellOnly))
+            {
+                basketDirection = TradeType.Sell;
+                PlaceGridOrders(entryPrice, atrValue);
+                lastSignalIndex = index;
+                if (EnableDebugMode) Print($"[DEBUG] Bearish signal detected. Placed SELL grid. Time {Server.Time}");
+            }
+
+            // EMA-touch exit logic for profitable basket
+            HandleEMATouchExit();
+        }
+
+
+        // ============================================================================
+        // SESSION FILTER
+        // Purpose: Restricts trading to specific market sessions (London and New York)
+        // Why: Avoids trading during low-liquidity periods, reducing false signals
+        // ============================================================================
+        private bool IsWithinTradingSessions()
+        {
+            var utcHour = Server.Time.Hour; // Current server time in UTC
+            bool london = utcHour >= LondonStartHour && utcHour < LondonEndHour; // Check London session
+            bool newYork = utcHour >= NYStartHour && utcHour < NYEndHour;        // Check New York session
+            return london || newYork; // Trade only if within either session
+        }
+
+        // ============================================================================
+        // GRID ORDER PLACEMENT
+        // ============================================================================
+        private void PlaceGridOrders(double entryPrice, double atrValue)
+        {
+            // Calculate initial Stop Loss (SL) and Take Profit (TP) for the basket
+            CalculateSLandTP(entryPrice, atrValue, out basketSL, out basketTP);
+
+            // Place the main market order in the detected trend direction
+            var result = ExecuteMarketOrder(basketDirection, SymbolName, Symbol.QuantityToVolumeInUnits(Volume), mainEntryLabel);
+            if (result.IsSuccessful)
+            {
+                mainEntryId = result.Position.Id; // Track main entry position ID for basket management
+                ModifyPositionWithValidation(result.Position, basketSL, basketTP); // Apply SL/TP with validation
+            }
+
+            // Clear previous grid levels and prepare new ones
+            gridLevelsPrices.Clear();
+
+            // Place additional grid orders at ATR-based intervals
+            for (int i = 1; i <= GridLevels; i++)
+            {
+                // Calculate grid price based on basket direction and ATR multiplier
+                double gridPrice = basketDirection == TradeType.Buy
+                    ? entryPrice + (i * atrValue * AtrGridMultiplier)
+                    : entryPrice - (i * atrValue * AtrGridMultiplier);
+
+                gridLevelsPrices.Add(gridPrice); // Store for SL lock logic later
+
+                // Place stop order at calculated grid price
+                PlaceStopOrder(basketDirection, SymbolName, Symbol.QuantityToVolumeInUnits(Volume), gridPrice, "Grid" + i);
+                // Note: SL/TP will be applied after these orders are triggered
+            }
+
+            // Apply unified SL/TP to all active positions in the basket
+            ApplyUnifiedSLTP(basketSL, basketTP);
+        }
+
+        // ============================================================================
+        // SL/TP VALIDATION AND APPLICATION
+        // ============================================================================
+        private void ModifyPositionWithValidation(Position pos, double sl, double tp)
+        {
+            // Validate SL/TP before modifying position
+            if (IsValidSLTP(sl, tp, pos.TradeType))
+                ModifyPosition(pos, sl, tp); // Apply SL/TP if valid
+            else
+                Print($"[WARNING] Skipped SL/TP update for Position {pos.Id} due to invalid levels.");
+        }
+
+        // Checks if SL and TP are correctly placed relative to current price and minimum distance
+        private bool IsValidSLTP(double sl, double tp, TradeType type)
+        {
+            double minDistance = Symbol.PipSize * 10; // Minimum distance (10 pips) to comply with broker rules
+            double currentPrice = type == TradeType.Buy ? Symbol.Bid : Symbol.Ask;
+
+            // For Buy: SL must be below current price, TP above current price
+            if (type == TradeType.Buy)
+                return sl < currentPrice - minDistance && tp > currentPrice + minDistance;
+            // For Sell: SL must be above current price, TP below current price
+            else
+                return sl > currentPrice + minDistance && tp < currentPrice - minDistance;
+        }
+
+        // Applies unified SL/TP to all positions in the basket
+        private void ApplyUnifiedSLTP(double slPrice, double tpPrice)
+        {
+            foreach (var pos in Positions)
+            {
+                if (pos.SymbolName == SymbolName && pos.TradeType == basketDirection)
+                    ModifyPositionWithValidation(pos, slPrice, tpPrice);
+            }
+        }
+
+        // ============================================================================
+        // EMA TOUCH EXIT LOGIC
+        // Purpose: Closes the entire basket when price touches the slow EMA and basket is profitable
+        // ============================================================================
+        private void HandleEMATouchExit()
+        {
+            var basketPositions = GetBasketPositions();
+            if (basketPositions.Count == 0) return; // No active basket, exit method
+
+            // Calculate total profit of the basket
+            double basketProfitCash = 0;
+            foreach (var pos in basketPositions) basketProfitCash += pos.NetProfit;
+
+            // Only trigger EMA exit if basket is profitable
+            if (basketProfitCash > 0)
+            {
+                double lastClose = Bars.ClosePrices.Last(1); // Last closed bar price
+
+                // Check if price touched slow EMA (depending on basket direction)
+                if ((basketDirection == TradeType.Buy && lastClose <= slowEMA.Result.LastValue) ||
+                    (basketDirection == TradeType.Sell && lastClose >= slowEMA.Result.LastValue))
+                {
+                    Print("Closing profitable basket: EMA touch exit.");
+                    CloseBasket(basketPositions, CloseReason.EMATouchExit); // Close basket and tag reason
+                }
+            }
+        }
+
+
+        // ============================================================================
+        // HELPER FUNCTIONS
+        // Purpose: Utility methods for basket management and position handling
+        // ============================================================================
+        private bool HasActiveBasket()
+        {
+            // Checks if there is an active basket by looking for the main entry label
+            foreach (var pos in Positions)
+                if (pos.Label == mainEntryLabel) return true; // Basket exists if main entry is found
+            return false; // No active basket
+        }
+
+        private List<Position> GetBasketPositions()
+        {
+            // Collects all positions that belong to the current basket (same symbol and direction)
+            var basketPositions = new List<Position>();
+            foreach (var pos in Positions)
+                if (pos.SymbolName == SymbolName && pos.TradeType == basketDirection)
+                    basketPositions.Add(pos);
+            return basketPositions; // Returns list of basket positions for unified management
+        }
+
+        private void CloseBasket(List<Position> basketPositions, CloseReason reason = CloseReason.Unknown)
+        {
+            // Closes all positions in the basket and records the reason for closure
+            foreach (var pos in basketPositions)
+            {
+                positionCloseReasons[pos.Id] = reason; // Track closure reason for logging
+                ClosePosition(pos); // Close each position
+            }
+
+            // Cancel all pending grid orders to prevent new entries after basket closure
+            foreach (var order in PendingOrders)
+                if (order.Label.StartsWith("Grid")) CancelPendingOrder(order);
+
+            // Reset basket tracking variables
+            mainEntryId = -1;
+            gridLevelsPrices.Clear();
+        }
+
+        private void OnPositionClosed(PositionClosedEventArgs args)
+        {
+            // Determine closure reason: either custom reason or broker-provided reason
+            CloseReason reason = positionCloseReasons.ContainsKey(args.Position.Id)
+                ? positionCloseReasons[args.Position.Id]
+                : DetectBrokerCloseReason(args);
+
+            // Log closure details for transparency
+            Print($"Position {args.Position.Id} closed. Reason: {reason}, Net Profit: {args.Position.NetProfit:F2}");
+
+            // If main entry is closed, clean up remaining grid positions and pending orders
+            if (args.Position.Id == mainEntryId)
+            {
+                foreach (var pos in Positions)
+                    if (pos.Label.StartsWith("Grid")) ClosePosition(pos);
+                foreach (var order in PendingOrders)
+                    if (order.Label.StartsWith("Grid")) CancelPendingOrder(order);
+                mainEntryId = -1; // Reset main entry ID
+            }
+        }
+
+        private CloseReason DetectBrokerCloseReason(PositionClosedEventArgs args)
+        {
+            // Maps broker-provided closure reason to custom CloseReason enum
+            switch (args.Reason)
+            {
+                case PositionCloseReason.StopLoss: return CloseReason.StopLossHit;
+                case PositionCloseReason.TakeProfit: return CloseReason.TakeProfitHit;
+                case PositionCloseReason.Closed: return CloseReason.ManualClose; // Manual close by user
+                default: return CloseReason.Unknown; // Fallback if reason is not recognised
+            }
+        }
+
+        // ============================================================================
+        // SL/TP CALCULATION
+        // Purpose: Dynamically calculates Stop Loss and Take Profit based on SR, ATR, and ADX
+        // ============================================================================
+        private void CalculateSLandTP(double entryPrice, double atrValue, out double slPrice, out double tpPrice)
+        {
+            // Step 1: Calculate Support/Resistance levels from historical bars
+            var srBars = MarketData.GetBars(SR_TimeFrame);
+            int startIndex = srBars.Count - SR_LookbackBars;
+            double highestHigh = double.MinValue;
+            double lowestLow = double.MaxValue;
+
+            for (int i = startIndex; i < srBars.Count; i++)
+            {
+                if (srBars.HighPrices[i] > highestHigh) highestHigh = srBars.HighPrices[i];
+                if (srBars.LowPrices[i] < lowestLow) lowestLow = srBars.LowPrices[i];
+            }
+
+            // Add buffer to SR levels for extra safety
+            double buffer = SR_BufferPips * Symbol.PipSize;
+            double srSL = basketDirection == TradeType.Buy ? lowestLow - buffer : highestHigh + buffer;
+
+            // Step 2: ATR-based fallback SL (in case SR is too far)
+            double atrSL = basketDirection == TradeType.Buy ? entryPrice - (atrValue * 2) : entryPrice + (atrValue * 2);
+
+            // Final SL = more conservative of SR and ATR
+            slPrice = basketDirection == TradeType.Buy ? Math.Min(srSL, atrSL) : Math.Max(srSL, atrSL);
+
+            // Step 3: ATR-based SL lock logic (locks SL beyond last grid level to protect profits)
+            double atrBuffer = atr.Result.LastValue * AtrBufferMultiplier;
+            if (gridLevelsPrices.Count > 0)
+            {
+                double lastGridPrice = gridLevelsPrices[gridLevelsPrices.Count - 1];
+                double lockPrice = double.NaN;
+
+                // For Buy basket: lock SL above last grid level if price moves up
+                if (basketDirection == TradeType.Buy && Symbol.Bid > lastGridPrice)
+                    lockPrice = lastGridPrice + atrBuffer;
+                // For Sell basket: lock SL below last grid level if price moves down
+                else if (basketDirection == TradeType.Sell && Symbol.Ask < lastGridPrice)
+                    lockPrice = lastGridPrice - atrBuffer;
+
+                // Update SL if lock price is valid and improves previous SL
+                if (!double.IsNaN(lockPrice))
+                {
+                    if (double.IsNaN(lastBasketSL)) lastBasketSL = lockPrice;
+                    else if ((basketDirection == TradeType.Buy && lockPrice > lastBasketSL) ||
+                             (basketDirection == TradeType.Sell && lockPrice < lastBasketSL))
+                        lastBasketSL = lockPrice;
+
+                    slPrice = lastBasketSL; // Override SL with locked SL
+                }
+            }
+
+            // Step 4: Dynamic TP multiplier based on ADX (stronger trend = larger TP)
+            double multiplier = adx.ADX.LastValue > 40 ? 6.0 : adx.ADX.LastValue > 25 ? 4.0 : 2.5;
+            tpPrice = basketDirection == TradeType.Buy ? entryPrice + (atrValue * multiplier) : entryPrice - (atrValue * multiplier);
+
+            // Step 5: Enforce minimum Risk/Reward ratio (1.5)
+            double slDistance = Math.Abs(entryPrice - slPrice);
+            double tpDistance = Math.Abs(entryPrice - tpPrice);
+            if (tpDistance < slDistance * 1.5)
+                tpPrice = basketDirection == TradeType.Buy ? entryPrice + (slDistance * 1.5) : entryPrice - (slDistance * 1.5);
+        }
+    }
+}
+
+
